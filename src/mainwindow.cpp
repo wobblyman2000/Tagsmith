@@ -83,8 +83,8 @@ void MainWindow::applyDarkTheme() {
         "QTreeView::item { padding: 3px; }"
         "QTreeView::item:selected { background-color: #313244; color: #89b4fa; }"
         "QTreeView::item:hover { background-color: #1e1e2e; }"
-        "QLineEdit { background-color: #313244; color: #cdd6f4; border: 1px solid #45475a; border-radius: 4px; padding: 4px 8px; }"
-        "QLineEdit:focus { border: 1px solid #89b4fa; }"
+        "QLineEdit, QComboBox { background-color: #313244; color: #cdd6f4; border: 1px solid #45475a; border-radius: 4px; padding: 4px 8px; }"
+        "QLineEdit:focus, QComboBox:focus { border: 1px solid #89b4fa; }"
         "QPushButton { background-color: #313244; color: #cdd6f4; border: 1px solid #45475a; border-radius: 4px; padding: 5px 10px; font-weight: bold; }"
         "QPushButton:hover { background-color: #45475a; }"
         "QCheckBox { color: #cdd6f4; }"
@@ -114,16 +114,31 @@ void MainWindow::setupUI() {
     m_chkRecursive = new QCheckBox("Include Subfolders", topBar);
     m_chkRecursive->setChecked(true);
 
+    m_comboAuditFilter = new QComboBox(topBar);
+    m_comboAuditFilter->setToolTip("Library Audit Filter — isolate tracks with missing or inconsistent metadata");
+    m_comboAuditFilter->addItem("Audit: All Tracks", static_cast<int>(AuditFilter::None));
+    m_comboAuditFilter->addItem("⚠ Any Issue", static_cast<int>(AuditFilter::AnyIssue));
+    m_comboAuditFilter->addItem("Missing Cover Art", static_cast<int>(AuditFilter::MissingArtwork));
+    m_comboAuditFilter->addItem("Oversized Art (>1 MB)", static_cast<int>(AuditFilter::OversizedArtwork));
+    m_comboAuditFilter->addItem("Missing Album Artist", static_cast<int>(AuditFilter::MissingAlbumArtist));
+    m_comboAuditFilter->addItem("Missing Year", static_cast<int>(AuditFilter::MissingYear));
+    m_comboAuditFilter->addItem("Missing Album Type", static_cast<int>(AuditFilter::MissingAlbumType));
+    m_comboAuditFilter->addItem("Inconsistent Folder Tags", static_cast<int>(AuditFilter::InconsistentFolder));
+    m_comboAuditFilter->addItem("Duplicate Track #", static_cast<int>(AuditFilter::DuplicateTrackNum));
+    m_comboAuditFilter->addItem("Modified (Unsaved)", static_cast<int>(AuditFilter::ModifiedOnly));
+    m_comboAuditFilter->setMinimumWidth(175);
+
     m_filterEdit = new QLineEdit(topBar);
     m_filterEdit->setPlaceholderText("🔍 Filter tracks (filename, title, artist, album, genre, format)...");
     m_filterEdit->setClearButtonEnabled(true);
-    m_filterEdit->setMinimumWidth(280);
+    m_filterEdit->setMinimumWidth(240);
 
     topLay->addWidget(btnOpenFolder);
     topLay->addWidget(btnAddFiles);
     topLay->addWidget(btnClear);
     topLay->addWidget(m_chkRecursive);
     topLay->addStretch();
+    topLay->addWidget(m_comboAuditFilter);
     topLay->addWidget(m_filterEdit, 1);
 
     rootLayout->addWidget(topBar);
@@ -202,6 +217,11 @@ void MainWindow::setupUI() {
     connect(btnClear, &QPushButton::clicked, this, &MainWindow::onClearList);
     connect(m_chkRecursive, &QCheckBox::toggled, this, &MainWindow::onRecursiveToggled);
     connect(m_filterEdit, &QLineEdit::textChanged, m_editor, &TagEditorWidget::filterTracks);
+    connect(m_comboAuditFilter, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index < 0) return;
+        auto filter = static_cast<AuditFilter>(m_comboAuditFilter->itemData(index).toInt());
+        m_editor->setAuditFilter(filter);
+    });
 
     connect(m_folderTree, &QTreeView::clicked, this, &MainWindow::onFolderTreeClicked);
     connect(m_pathEdit, &QLineEdit::returnPressed, this, [this]() {
@@ -297,6 +317,11 @@ void MainWindow::setupMenus() {
     QAction* actCase = toolsMenu->addAction("Case Converter (In-Memory)...");
     QAction* actBatchCase = toolsMenu->addAction("Batch Case & Cleanup (Preview)...");
     toolsMenu->addSeparator();
+    QAction* actImportList = toolsMenu->addAction("📋 Import Tracklist / CUE Sheet...");
+    QAction* actEmbedArt = toolsMenu->addAction("🖼️ Embed Folder Artwork (cover.jpg → Tags)");
+    QAction* actExportArt = toolsMenu->addAction("🖼️ Export Artwork to Folder (Tags → cover.jpg)");
+    QAction* actAuditSummary = toolsMenu->addAction("🔍 Library Audit Summary...");
+    toolsMenu->addSeparator();
     QAction* actOnline = toolsMenu->addAction("🌐 Fetch Online Metadata (MusicBrainz / Discogs)...");
     QAction* actLyrics = toolsMenu->addAction("Fetch Lyrics Online");
     toolsMenu->addSeparator();
@@ -311,6 +336,10 @@ void MainWindow::setupMenus() {
     connect(actAutoNum, &QAction::triggered, m_editor, &TagEditorWidget::onTrackNumberWizard);
     connect(actCase, &QAction::triggered, m_editor, &TagEditorWidget::onCaseConversion);
     connect(actBatchCase, &QAction::triggered, m_editor, &TagEditorWidget::onBatchCasingDialog);
+    connect(actImportList, &QAction::triggered, m_editor, &TagEditorWidget::onImportTracklist);
+    connect(actEmbedArt, &QAction::triggered, m_editor, &TagEditorWidget::onEmbedFolderArtwork);
+    connect(actExportArt, &QAction::triggered, m_editor, &TagEditorWidget::onExportFolderArtwork);
+    connect(actAuditSummary, &QAction::triggered, m_editor, &TagEditorWidget::onShowAuditSummary);
     connect(actOnline, &QAction::triggered, m_editor, &TagEditorWidget::onOnlineScrape);
     connect(actLyrics, &QAction::triggered, m_editor, &TagEditorWidget::onFetchLyricsClicked);
     connect(actReplayGain, &QAction::triggered, m_editor, &TagEditorWidget::onScanReplayGain);
@@ -559,6 +588,13 @@ void MainWindow::onAbout() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (m_editor->isBusy()) {
+        QMessageBox::warning(this, "Operation In Progress",
+            "A background load or save operation is currently running.\n"
+            "Please wait for it to finish or click Cancel before closing.");
+        event->ignore();
+        return;
+    }
     if (!confirmDiscardUnsaved()) {
         event->ignore();
         return;

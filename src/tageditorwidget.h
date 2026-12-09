@@ -14,7 +14,28 @@
 #include <QPlainTextEdit>
 #include <QComboBox>
 #include <QToolButton>
+#include <QProgressBar>
+#include <QThread>
+#include <atomic>
 #include "metadataextractor.h"
+
+enum class AuditFilter {
+    None = 0,
+    AnyIssue,
+    MissingArtwork,
+    OversizedArtwork,
+    MissingAlbumArtist,
+    MissingYear,
+    MissingAlbumType,
+    InconsistentFolder,
+    DuplicateTrackNum,
+    ModifiedOnly
+};
+
+struct ActionChain {
+    QString name;
+    QStringList steps;
+};
 
 struct TrackEditInfo {
     QString originalPath;
@@ -31,12 +52,14 @@ class TagEditorWidget : public QWidget {
     Q_OBJECT
 public:
     explicit TagEditorWidget(const QStringList& filePaths = {}, QWidget* parent = nullptr);
-    ~TagEditorWidget() override = default;
+    ~TagEditorWidget() override;
 
     // Standalone app integration API
     void loadPaths(const QStringList& paths, bool append = false);
     void clearTracks();
     bool hasUnsavedChanges() const;
+    bool isBusy() const { return m_isBusy; }
+    void cancelCurrentOperation();
     int trackCount() const { return m_tracks.size(); }
     int modifiedCount() const;
     const QList<TrackEditInfo>& tracks() const { return m_tracks; }
@@ -45,6 +68,8 @@ public:
     void selectTrackIndex(int trackIdx);
     void selectAllTracks();
     void filterTracks(const QString& query);
+    void setAuditFilter(AuditFilter filter);
+    AuditFilter auditFilter() const { return m_auditFilter; }
     void setRecursiveScan(bool recursive) { m_recursiveScan = recursive; }
     bool recursiveScan() const { return m_recursiveScan; }
     void setGroupByFolder(bool grouped);
@@ -53,11 +78,15 @@ public:
     void collapseAllFolders();
     void setActiveTab(int index);
 
+    // Used by inline edit delegate to check field locks
+    bool isTrackColumnLocked(int trackIdx, int column) const;
+
 signals:
     void trackDoubleClicked(const QString& filePath, const QString& displayLabel);
     void statusChanged(const QString& message);
     void modifiedCountChanged(int modified, int total);
     void aboutToSaveFiles();
+    void busyStateChanged(bool busy);
 
 public slots:
     void onAutoTagFromFilename();
@@ -79,11 +108,16 @@ public slots:
     void onAcoustIdScan();
     void onAutoSetDiscFromFolder();
     void onAutoNumberPerFolder();
+    void onEmbedFolderArtwork();
+    void onExportFolderArtwork();
+    void onImportTracklist();
+    void onShowAuditSummary();
 
 private slots:
     void onTableSelectionChanged();
     void onTreeItemClicked(QTreeWidgetItem* item, int column);
     void onTreeItemDoubleClicked(QTreeWidgetItem* item, int column);
+    void onTreeItemChanged(QTreeWidgetItem* item, int column);
     void onFieldEdited();
     void onBrowseArtwork();
     void onPasteArtwork();
@@ -98,6 +132,13 @@ private slots:
     void updateGeneratePreview();
     void onApplyLiveGenerate();
     void onApplyFindReplace();
+    void onSaveRenamePreset();
+    void onDeleteRenamePreset();
+    void onSaveGeneratePreset();
+    void onDeleteGeneratePreset();
+    void onRunActionChain();
+    void onEditActionChain();
+    void onDeleteActionChain();
 
 private:
     void setupUI();
@@ -106,7 +147,11 @@ private:
     void setupTransformTab(QWidget* parent);
     void loadFiles();
     void appendPathsInternal(const QStringList& paths);
+    void startAsyncLoad(const QStringList& paths, bool append);
+    void startAsyncSave();
+    void setBusyUi(bool busy, const QString& label = QString(), int maxVal = 0);
     void populateTable();
+    void applyFiltersToTree();
     void updateFormFromSelection();
     void applyFieldsToSelection();
     void saveTagsToDisk();
@@ -115,8 +160,12 @@ private:
     QList<int> selectedTrackIndicesSorted() const;
     QString computeCommonBaseDir() const;
     QString formatPatternForTrack(const TrackEditInfo& track, const QString& pattern, bool padTrack) const;
-    void applyBatchTransform(const QString& actionId);
+    void applyBatchTransform(const QString& actionId, bool pushUndo = true);
     void applyAlbumTypeToSelection(const QString& albumType);
+    int runEmbedFolderArtworkInternal(const QSet<int>& target, bool overwriteExisting);
+    void loadActionChains();
+    void saveActionChains();
+    void refreshActionChainCombo();
 
     // Helpers
     QPixmap loadArtworkPixmap(const QByteArray& data, const QString& mimeType);
@@ -125,10 +174,23 @@ private:
     QStringList m_initialPaths;
     QList<TrackEditInfo> m_tracks;
     bool m_blockFormUpdates = false;
+    bool m_blockTreeUpdates = false;
     bool m_recursiveScan = true;
     bool m_groupByFolder = true;
     QString m_currentFilter;
+    AuditFilter m_auditFilter = AuditFilter::None;
     QSet<QString> m_collapsedFolders;
+
+    // Async I/O worker state
+    bool m_isBusy = false;
+    std::atomic<bool> m_cancelRequested{false};
+    QThread* m_workerThread = nullptr;
+    QWidget* m_progressWidget = nullptr;
+    QLabel* m_lblProgress = nullptr;
+    QProgressBar* m_progressBar = nullptr;
+    QPushButton* m_btnCancelTask = nullptr;
+    QPushButton* m_btnApply = nullptr;
+    QPushButton* m_btnSave = nullptr;
 
     // UI elements - Left Panel (TagScanner-style Grouped Tree)
     QTreeWidget* m_treeFiles = nullptr;
@@ -219,7 +281,9 @@ private:
     QComboBox* m_comboGenPattern = nullptr;
     QTableWidget* m_tableGenPreview = nullptr;
 
-    // Tab 4: Transform & Find/Replace
+    // Tab 4: Transform, Find/Replace & Action Chains
+    QComboBox* m_comboActionChain = nullptr;
+    QList<ActionChain> m_actionChains;
     QComboBox* m_comboFindField = nullptr;
     QLineEdit* m_editFindText = nullptr;
     QLineEdit* m_editReplaceText = nullptr;

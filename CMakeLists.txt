@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Tagsmith VERSION 1.1.1 LANGUAGES CXX)
+project(Tagsmith VERSION 1.2.0 LANGUAGES CXX)
 
 configure_file(
     "${PROJECT_SOURCE_DIR}/src/version.h.in"
@@ -35,6 +35,8 @@ add_executable(Tagsmith
     src/metadatafetcherdialog.cpp
     src/metadatacasingdialog.h
     src/metadatacasingdialog.cpp
+    src/tracklistimportdialog.h
+    src/tracklistimportdialog.cpp
     src/theme.h
     src/resources.qrc
 )

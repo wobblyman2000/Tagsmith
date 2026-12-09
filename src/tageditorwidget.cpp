@@ -4,6 +4,7 @@
 #include "tageditordialog.h"
 #include "metadataextractor.h"
 #include "metadatafetcherdialog.h"
+#include "tracklistimportdialog.h"
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QHeaderView>
@@ -40,9 +41,44 @@
 #include <QProgressDialog>
 #include <QEventLoop>
 #include <QGridLayout>
+#include <QStyledItemDelegate>
+#include <QListWidget>
+#include <QKeyEvent>
+#include <QPointer>
 #include <algorithm>
 #include <functional>
 #include <cmath>
+
+namespace {
+
+class TrackTreeEditDelegate : public QStyledItemDelegate {
+public:
+    explicit TrackTreeEditDelegate(TagEditorWidget* owner, QObject* parent = nullptr)
+        : QStyledItemDelegate(parent), m_owner(owner) {}
+
+    QWidget* createEditor(QWidget* parent, const QStyleOptionViewItem& option,
+                          const QModelIndex& index) const override {
+        // Editable columns: 1=Title, 2=Artist, 3=Album, 4=AlbumType, 5=Track, 6=Disc, 7=Year, 8=Genre
+        int col = index.column();
+        if (col < 1 || col > 8) return nullptr;
+
+        QModelIndex col0 = index.sibling(index.row(), 0);
+        int trackIdx = col0.data(Qt::UserRole).toInt();
+        if (trackIdx < 0) return nullptr; // Folder header row
+        if (m_owner && m_owner->isTrackColumnLocked(trackIdx, col)) return nullptr;
+
+        QWidget* editor = QStyledItemDelegate::createEditor(parent, option, index);
+        if (auto* le = qobject_cast<QLineEdit*>(editor)) {
+            le->setStyleSheet("QLineEdit { background-color: #313244; color: #cdd6f4; border: 1px solid #89b4fa; padding: 1px 4px; }");
+        }
+        return editor;
+    }
+
+private:
+    TagEditorWidget* m_owner = nullptr;
+};
+
+} // namespace
 
 TagEditorWidget::TagEditorWidget(const QStringList& filePaths, QWidget* parent)
     : QWidget(parent)
@@ -70,9 +106,14 @@ TagEditorWidget::TagEditorWidget(const QStringList& filePaths, QWidget* parent)
 
     setupUI();
     if (!m_initialPaths.isEmpty()) {
-        loadFiles();
-        populateTable();
-        updateFormFromSelection();
+        loadPaths(m_initialPaths, false);
+    }
+}
+
+TagEditorWidget::~TagEditorWidget() {
+    cancelCurrentOperation();
+    if (m_workerThread) {
+        m_workerThread->wait(3000);
     }
 }
 
@@ -129,6 +170,11 @@ void TagEditorWidget::setupUI() {
     menuQuick->addSeparator();
     QAction* actPerFolderNum = menuQuick->addAction("Auto-Number Tracks Per Folder (CD1: 1..N, CD2: 1..N)");
     QAction* actDiscFromDir = menuQuick->addAction("Auto-Set Disc # from Folder Name (CD1/CD2)");
+    menuQuick->addSeparator();
+    QAction* actEmbedArt = menuQuick->addAction("🖼️ Embed Folder Artwork (cover.jpg → Tags)");
+    QAction* actExportArt = menuQuick->addAction("🖼️ Export Artwork to Folder (Tags → cover.jpg)");
+    QAction* actImportList = menuQuick->addAction("📋 Import Tracklist / CUE Sheet...");
+    QAction* actAuditSummary = menuQuick->addAction("🔍 Library Audit Summary...");
 
     btnQuickActions->setMenu(menuQuick);
     toolbar->addWidget(btnQuickActions);
@@ -140,6 +186,10 @@ void TagEditorWidget::setupUI() {
     connect(actTrim, &QAction::triggered, this, &TagEditorWidget::onQuickActionTriggered);
     connect(actPerFolderNum, &QAction::triggered, this, &TagEditorWidget::onAutoNumberPerFolder);
     connect(actDiscFromDir, &QAction::triggered, this, &TagEditorWidget::onAutoSetDiscFromFolder);
+    connect(actEmbedArt, &QAction::triggered, this, &TagEditorWidget::onEmbedFolderArtwork);
+    connect(actExportArt, &QAction::triggered, this, &TagEditorWidget::onExportFolderArtwork);
+    connect(actImportList, &QAction::triggered, this, &TagEditorWidget::onImportTracklist);
+    connect(actAuditSummary, &QAction::triggered, this, &TagEditorWidget::onShowAuditSummary);
 
     mainLayout->addWidget(toolbar);
 
@@ -164,10 +214,13 @@ void TagEditorWidget::setupUI() {
     btnCollapseAll->setStyleSheet("QPushButton { padding: 3px 8px; font-size: 11px; }");
     QCheckBox* chkGroupFolders = new QCheckBox("Group by Folder (CD1/CD2)", leftContainer);
     chkGroupFolders->setChecked(m_groupByFolder);
+    QLabel* lblInlineHint = new QLabel("F2 / click selected cell to edit inline • Double-click to play", leftContainer);
+    lblInlineHint->setStyleSheet("color: #6c7086; font-size: 11px;");
     treeBar->addWidget(chkGroupFolders);
     treeBar->addWidget(btnExpandAll);
     treeBar->addWidget(btnCollapseAll);
     treeBar->addStretch();
+    treeBar->addWidget(lblInlineHint);
     leftLayout->addLayout(treeBar);
 
     connect(btnExpandAll, &QPushButton::clicked, this, &TagEditorWidget::expandAllFolders);
@@ -181,7 +234,8 @@ void TagEditorWidget::setupUI() {
     m_treeFiles->header()->setStretchLastSection(true);
     m_treeFiles->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_treeFiles->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    m_treeFiles->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_treeFiles->setEditTriggers(QAbstractItemView::EditKeyPressed | QAbstractItemView::SelectedClicked);
+    m_treeFiles->setItemDelegate(new TrackTreeEditDelegate(this, m_treeFiles));
     m_treeFiles->setAlternatingRowColors(true);
     m_treeFiles->setUniformRowHeights(true);
     m_treeFiles->setIndentation(18);
@@ -641,19 +695,43 @@ void TagEditorWidget::setupUI() {
     splitter->setStretchFactor(1, 4);
     mainLayout->addWidget(splitter);
 
-    // 3. Action buttons
+    // 3. Action buttons + Async Progress Bar
     QHBoxLayout* bottomLayout = new QHBoxLayout();
-    QPushButton* btnApply = new QPushButton("Apply to Selection", this);
-    btnApply->setStyleSheet("QPushButton { background-color: #89b4fa; color: #11111b; font-weight: bold; }"
-                            "QPushButton:hover { background-color: #b4befe; }");
-    QPushButton* btnSave = new QPushButton("Save All Modified (Ctrl+S)", this);
-    btnSave->setStyleSheet("QPushButton { background-color: #a6e3a1; color: #11111b; font-weight: bold; }"
-                           "QPushButton:hover { background-color: #94e2d5; }");
+    m_btnApply = new QPushButton("Apply to Selection", this);
+    m_btnApply->setStyleSheet("QPushButton { background-color: #89b4fa; color: #11111b; font-weight: bold; }"
+                              "QPushButton:hover { background-color: #b4befe; }");
+    m_btnSave = new QPushButton("Save All Modified (Ctrl+S)", this);
+    m_btnSave->setStyleSheet("QPushButton { background-color: #a6e3a1; color: #11111b; font-weight: bold; }"
+                             "QPushButton:hover { background-color: #94e2d5; }");
 
-    bottomLayout->addWidget(btnApply);
-    bottomLayout->addWidget(btnSave);
+    m_progressWidget = new QWidget(this);
+    QHBoxLayout* progLay = new QHBoxLayout(m_progressWidget);
+    progLay->setContentsMargins(8, 0, 0, 0);
+    progLay->setSpacing(6);
+    m_lblProgress = new QLabel("", m_progressWidget);
+    m_lblProgress->setStyleSheet("color: #89b4fa; font-size: 12px;");
+    m_progressBar = new QProgressBar(m_progressWidget);
+    m_progressBar->setFixedWidth(200);
+    m_progressBar->setFixedHeight(18);
+    m_progressBar->setTextVisible(true);
+    m_progressBar->setStyleSheet(
+        "QProgressBar { background-color: #11111b; color: #cdd6f4; border: 1px solid #313244; border-radius: 4px; text-align: center; font-size: 11px; }"
+        "QProgressBar::chunk { background-color: #89b4fa; border-radius: 3px; }");
+    m_btnCancelTask = new QPushButton("Cancel", m_progressWidget);
+    m_btnCancelTask->setStyleSheet("QPushButton { background-color: #f38ba8; color: #11111b; font-weight: bold; padding: 3px 10px; }"
+                                   "QPushButton:hover { background-color: #eba0ac; }");
+    progLay->addWidget(m_lblProgress);
+    progLay->addWidget(m_progressBar);
+    progLay->addWidget(m_btnCancelTask);
+    m_progressWidget->setVisible(false);
+
+    bottomLayout->addWidget(m_btnApply);
+    bottomLayout->addWidget(m_btnSave);
     bottomLayout->addStretch();
+    bottomLayout->addWidget(m_progressWidget);
     mainLayout->addLayout(bottomLayout);
+
+    connect(m_btnCancelTask, &QPushButton::clicked, this, &TagEditorWidget::cancelCurrentOperation);
 
     // Connections
     m_treeFiles->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -661,6 +739,7 @@ void TagEditorWidget::setupUI() {
     connect(m_treeFiles, &QTreeWidget::itemSelectionChanged, this, &TagEditorWidget::onTableSelectionChanged);
     connect(m_treeFiles, &QTreeWidget::itemClicked, this, &TagEditorWidget::onTreeItemClicked);
     connect(m_treeFiles, &QTreeWidget::itemDoubleClicked, this, &TagEditorWidget::onTreeItemDoubleClicked);
+    connect(m_treeFiles, &QTreeWidget::itemChanged, this, &TagEditorWidget::onTreeItemChanged);
     connect(m_treeFiles, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* item) {
         QString folderPath = item->data(0, Qt::UserRole + 1).toString();
         if (!folderPath.isEmpty()) m_collapsedFolders.insert(folderPath);
@@ -688,20 +767,144 @@ void TagEditorWidget::setupUI() {
     connect(actCase, &QAction::triggered, this, &TagEditorWidget::onCaseConversion);
     connect(actScrape, &QAction::triggered, this, &TagEditorWidget::onOnlineScrape);
 
-    connect(btnApply, &QPushButton::clicked, this, &TagEditorWidget::onApplyClicked);
-    connect(btnSave, &QPushButton::clicked, this, &TagEditorWidget::onSaveClicked);
+    connect(m_btnApply, &QPushButton::clicked, this, &TagEditorWidget::onApplyClicked);
+    connect(m_btnSave, &QPushButton::clicked, this, &TagEditorWidget::onSaveClicked);
+}
+
+void TagEditorWidget::cancelCurrentOperation() {
+    m_cancelRequested.store(true);
+    if (m_lblProgress && m_isBusy) {
+        m_lblProgress->setText("Cancelling...");
+    }
+}
+
+void TagEditorWidget::setBusyUi(bool busy, const QString& label, int maxVal) {
+    m_isBusy = busy;
+    if (m_progressWidget) m_progressWidget->setVisible(busy);
+    if (m_lblProgress) m_lblProgress->setText(label);
+    if (m_progressBar) {
+        m_progressBar->setRange(0, maxVal);
+        m_progressBar->setValue(0);
+    }
+    if (m_btnApply) m_btnApply->setEnabled(!busy);
+    if (m_btnSave) m_btnSave->setEnabled(!busy);
+    emit busyStateChanged(busy);
 }
 
 void TagEditorWidget::loadPaths(const QStringList& paths, bool append) {
+    if (m_isBusy) {
+        emit statusChanged("Please wait for the current operation to finish (or click Cancel).");
+        return;
+    }
+    if (paths.isEmpty()) return;
+    startAsyncLoad(paths, append);
+}
+
+void TagEditorWidget::startAsyncLoad(const QStringList& paths, bool append) {
     if (!append) {
         m_tracks.clear();
         m_undoStack.clear();
         m_redoStack.clear();
         m_collapsedFolders.clear();
+        populateTable();
+        updateFormFromSelection();
     }
-    appendPathsInternal(paths);
-    populateTable();
-    updateFormFromSelection();
+
+    QSet<QString> existingPaths;
+    for (const auto& t : m_tracks) existingPaths.insert(t.currentPath);
+    bool recursive = m_recursiveScan;
+
+    m_cancelRequested.store(false);
+    setBusyUi(true, "Scanning folders...", 0);
+
+    QPointer<TagEditorWidget> guard(this);
+    m_workerThread = QThread::create([this, guard, paths, existingPaths, recursive]() {
+        QStringList nameFilters;
+        for (const QString& ext : TagLibBackend::supportedExtensions()) {
+            nameFilters << ("*." + ext);
+        }
+
+        QStringList finalFiles;
+        for (const QString& path : paths) {
+            if (m_cancelRequested.load()) break;
+            QFileInfo info(path);
+            if (!info.exists()) continue;
+            if (info.isDir()) {
+                QDirIterator::IteratorFlags flags = recursive
+                    ? QDirIterator::Subdirectories
+                    : QDirIterator::NoIteratorFlags;
+                QDirIterator it(path, nameFilters, QDir::Files, flags);
+                while (it.hasNext()) {
+                    if (m_cancelRequested.load()) break;
+                    finalFiles.append(it.next());
+                }
+            } else if (TagLibBackend::isSupportedAudioFile(path)) {
+                finalFiles.append(info.absoluteFilePath());
+            }
+        }
+
+        finalFiles.removeDuplicates();
+        finalFiles.sort();
+
+        QStringList toRead;
+        for (const QString& p : finalFiles) {
+            if (!existingPaths.contains(p)) toRead.append(p);
+        }
+
+        const int total = toRead.size();
+        if (guard) {
+            QMetaObject::invokeMethod(guard, [this, total]() {
+                if (m_progressBar) m_progressBar->setRange(0, qMax(1, total));
+                if (m_lblProgress) m_lblProgress->setText(QString("Loading 0 / %1...").arg(total));
+            }, Qt::QueuedConnection);
+        }
+
+        QList<TrackEditInfo> loaded;
+        loaded.reserve(total);
+        int count = 0;
+        for (const QString& path : toRead) {
+            if (m_cancelRequested.load()) break;
+            TrackEditInfo info;
+            info.originalPath = path;
+            info.currentPath = path;
+            if (!TagLibBackend::readMetadata(path, info.metadata, &info.coverData, &info.coverMimeType)) {
+                info.metadata = MetadataExtractor::extract(path);
+            }
+            loaded.append(std::move(info));
+            count++;
+
+            if (guard && (count % 5 == 0 || count == total)) {
+                QString fname = QFileInfo(path).fileName();
+                QMetaObject::invokeMethod(guard, [this, count, total, fname]() {
+                    if (m_progressBar) m_progressBar->setValue(count);
+                    if (m_lblProgress) m_lblProgress->setText(QString("Loading %1/%2: %3").arg(count).arg(total).arg(fname));
+                }, Qt::QueuedConnection);
+            }
+        }
+
+        bool cancelled = m_cancelRequested.load();
+        if (guard) {
+            QMetaObject::invokeMethod(guard, [this, loaded = std::move(loaded), cancelled]() mutable {
+                for (auto& t : loaded) {
+                    m_tracks.append(std::move(t));
+                }
+                setBusyUi(false);
+                populateTable();
+                updateFormFromSelection();
+                if (cancelled) {
+                    emit statusChanged(QString("Loading cancelled (%1 tracks loaded).").arg(m_tracks.size()));
+                }
+            }, Qt::QueuedConnection);
+        }
+    });
+
+    connect(m_workerThread, &QThread::finished, this, [this]() {
+        if (m_workerThread) {
+            m_workerThread->deleteLater();
+            m_workerThread = nullptr;
+        }
+    });
+    m_workerThread->start();
 }
 
 void TagEditorWidget::clearTracks() {
@@ -825,9 +1028,94 @@ void TagEditorWidget::setActiveTab(int index) {
 
 void TagEditorWidget::filterTracks(const QString& query) {
     m_currentFilter = query.trimmed().toLower();
+    applyFiltersToTree();
+}
+
+void TagEditorWidget::setAuditFilter(AuditFilter filter) {
+    m_auditFilter = filter;
+    applyFiltersToTree();
+}
+
+void TagEditorWidget::applyFiltersToTree() {
     if (!m_treeFiles) return;
 
-    auto matches = [&](int idx) -> bool {
+    // Precompute folder-level audit sets if needed
+    QSet<QString> inconsistentDirs;
+    QSet<int> duplicateTrackIndices;
+
+    bool needFolderAudit = (m_auditFilter == AuditFilter::AnyIssue ||
+                            m_auditFilter == AuditFilter::InconsistentFolder ||
+                            m_auditFilter == AuditFilter::DuplicateTrackNum);
+
+    if (needFolderAudit) {
+        QMap<QString, QSet<QString>> dirAlbums;
+        QMap<QString, QSet<QString>> dirYears;
+        QMap<QString, QSet<QString>> dirAlbumArtists;
+        QMap<QString, QMap<QString, QList<int>>> dirTrackNums;
+
+        for (int i = 0; i < m_tracks.size(); ++i) {
+            const TrackEditInfo& t = m_tracks[i];
+            QString dir = QFileInfo(t.currentPath).absolutePath();
+            if (!t.metadata.album.trimmed().isEmpty()) dirAlbums[dir].insert(t.metadata.album.trimmed().toLower());
+            if (!t.metadata.year.trimmed().isEmpty()) dirYears[dir].insert(t.metadata.year.trimmed());
+            if (!t.metadata.albumArtist.trimmed().isEmpty()) dirAlbumArtists[dir].insert(t.metadata.albumArtist.trimmed().toLower());
+
+            QString trk = t.metadata.track.trimmed();
+            if (!trk.isEmpty()) {
+                bool ok = false;
+                int tn = trk.toInt(&ok);
+                QString normTrack = ok ? QString::number(tn) : trk;
+                QString normDisc = t.metadata.discNumber.trimmed();
+                dirTrackNums[dir][normDisc + "#" + normTrack].append(i);
+            }
+        }
+
+        for (auto it = dirAlbums.constBegin(); it != dirAlbums.constEnd(); ++it) {
+            if (it.value().size() > 1) inconsistentDirs.insert(it.key());
+        }
+        for (auto it = dirYears.constBegin(); it != dirYears.constEnd(); ++it) {
+            if (it.value().size() > 1) inconsistentDirs.insert(it.key());
+        }
+        for (auto it = dirAlbumArtists.constBegin(); it != dirAlbumArtists.constEnd(); ++it) {
+            if (it.value().size() > 1) inconsistentDirs.insert(it.key());
+        }
+        for (auto dit = dirTrackNums.constBegin(); dit != dirTrackNums.constEnd(); ++dit) {
+            for (auto tit = dit.value().constBegin(); tit != dit.value().constEnd(); ++tit) {
+                if (tit.value().size() > 1) {
+                    for (int idx : tit.value()) duplicateTrackIndices.insert(idx);
+                }
+            }
+        }
+    }
+
+    auto matchesAudit = [&](int idx) -> bool {
+        if (m_auditFilter == AuditFilter::None) return true;
+        const TrackEditInfo& t = m_tracks[idx];
+        bool missingArt = t.coverData.isEmpty();
+        bool oversizedArt = t.coverData.size() > (1024 * 1024);
+        bool missingAA = t.metadata.albumArtist.trimmed().isEmpty();
+        bool missingYear = t.metadata.year.trimmed().isEmpty();
+        bool missingType = t.metadata.albumType.trimmed().isEmpty();
+        bool inconsistent = inconsistentDirs.contains(QFileInfo(t.currentPath).absolutePath());
+        bool dupTrack = duplicateTrackIndices.contains(idx);
+
+        switch (m_auditFilter) {
+            case AuditFilter::None: return true;
+            case AuditFilter::AnyIssue:
+                return missingArt || oversizedArt || missingAA || missingYear || missingType || inconsistent || dupTrack;
+            case AuditFilter::MissingArtwork: return missingArt;
+            case AuditFilter::OversizedArtwork: return oversizedArt;
+            case AuditFilter::MissingAlbumArtist: return missingAA;
+            case AuditFilter::MissingYear: return missingYear;
+            case AuditFilter::MissingAlbumType: return missingType;
+            case AuditFilter::InconsistentFolder: return inconsistent;
+            case AuditFilter::DuplicateTrackNum: return dupTrack;
+            case AuditFilter::ModifiedOnly: return t.isModified;
+        }
+        return true;
+    };
+
+    auto matchesText = [&](int idx) -> bool {
         if (m_currentFilter.isEmpty()) return true;
         const TrackEditInfo& t = m_tracks[idx];
         QFileInfo fi(t.currentPath);
@@ -836,6 +1124,7 @@ void TagEditorWidget::filterTracks(const QString& query) {
                             t.metadata.title + " " +
                             t.metadata.artist + " " +
                             t.metadata.album + " " +
+                            t.metadata.albumArtist + " " +
                             t.metadata.albumType + " " +
                             t.metadata.genre + " " +
                             t.metadata.year + " " +
@@ -843,23 +1132,160 @@ void TagEditorWidget::filterTracks(const QString& query) {
         return haystack.contains(m_currentFilter);
     };
 
+    int visibleTracks = 0;
     for (int i = 0; i < m_treeFiles->topLevelItemCount(); ++i) {
         QTreeWidgetItem* top = m_treeFiles->topLevelItem(i);
         int idx = top->data(0, Qt::UserRole).toInt();
         if (idx >= 0) {
-            top->setHidden(!matches(idx));
+            bool vis = matchesText(idx) && matchesAudit(idx);
+            top->setHidden(!vis);
+            if (vis) visibleTracks++;
         } else {
             int visibleChildren = 0;
             for (int c = 0; c < top->childCount(); ++c) {
                 QTreeWidgetItem* child = top->child(c);
                 int cIdx = child->data(0, Qt::UserRole).toInt();
-                bool vis = (cIdx >= 0 && matches(cIdx));
+                bool vis = (cIdx >= 0 && matchesText(cIdx) && matchesAudit(cIdx));
                 child->setHidden(!vis);
-                if (vis) visibleChildren++;
+                if (vis) {
+                    visibleChildren++;
+                    visibleTracks++;
+                }
             }
             top->setHidden(visibleChildren == 0);
         }
     }
+
+    if (m_auditFilter != AuditFilter::None || !m_currentFilter.isEmpty()) {
+        emit statusChanged(QString("Showing %1 of %2 track(s) matching current filter.").arg(visibleTracks).arg(m_tracks.size()));
+    }
+}
+
+void TagEditorWidget::onShowAuditSummary() {
+    if (m_tracks.isEmpty()) {
+        QMessageBox::information(this, "Library Audit", "No tracks are currently loaded.");
+        return;
+    }
+
+    int missingArt = 0, oversizedArt = 0, missingAA = 0, missingYear = 0, missingType = 0;
+    QMap<QString, QSet<QString>> dirAlbums, dirYears, dirAlbumArtists;
+    QMap<QString, QMap<QString, int>> dirTrackCounts;
+
+    for (const auto& t : m_tracks) {
+        if (t.coverData.isEmpty()) missingArt++;
+        if (t.coverData.size() > 1024 * 1024) oversizedArt++;
+        if (t.metadata.albumArtist.trimmed().isEmpty()) missingAA++;
+        if (t.metadata.year.trimmed().isEmpty()) missingYear++;
+        if (t.metadata.albumType.trimmed().isEmpty()) missingType++;
+
+        QString dir = QFileInfo(t.currentPath).absolutePath();
+        if (!t.metadata.album.trimmed().isEmpty()) dirAlbums[dir].insert(t.metadata.album.trimmed().toLower());
+        if (!t.metadata.year.trimmed().isEmpty()) dirYears[dir].insert(t.metadata.year.trimmed());
+        if (!t.metadata.albumArtist.trimmed().isEmpty()) dirAlbumArtists[dir].insert(t.metadata.albumArtist.trimmed().toLower());
+
+        QString trk = t.metadata.track.trimmed();
+        if (!trk.isEmpty()) {
+            bool ok = false;
+            int tn = trk.toInt(&ok);
+            QString key = t.metadata.discNumber.trimmed() + "#" + (ok ? QString::number(tn) : trk);
+            dirTrackCounts[dir][key]++;
+        }
+    }
+
+    QSet<QString> inconsistentDirs;
+    for (auto it = dirAlbums.constBegin(); it != dirAlbums.constEnd(); ++it) if (it.value().size() > 1) inconsistentDirs.insert(it.key());
+    for (auto it = dirYears.constBegin(); it != dirYears.constEnd(); ++it) if (it.value().size() > 1) inconsistentDirs.insert(it.key());
+    for (auto it = dirAlbumArtists.constBegin(); it != dirAlbumArtists.constEnd(); ++it) if (it.value().size() > 1) inconsistentDirs.insert(it.key());
+
+    int dupTrackCount = 0;
+    for (auto dit = dirTrackCounts.constBegin(); dit != dirTrackCounts.constEnd(); ++dit) {
+        for (auto tit = dit.value().constBegin(); tit != dit.value().constEnd(); ++tit) {
+            if (tit.value() > 1) dupTrackCount += tit.value();
+        }
+    }
+
+    QString summary = QString(
+        "<b>Library Audit Summary (%1 tracks loaded)</b><br><br>"
+        "• Missing Cover Art: <b>%2</b><br>"
+        "• Oversized Artwork (&gt;1 MB): <b>%3</b><br>"
+        "• Missing Album Artist: <b>%4</b><br>"
+        "• Missing Year: <b>%5</b><br>"
+        "• Missing Album Type (Honeycomb): <b>%6</b><br>"
+        "• Folders with Inconsistent Album/Year/Album Artist: <b>%7</b><br>"
+        "• Tracks with Duplicate Track # in Same Disc: <b>%8</b><br><br>"
+        "<i>Tip: Use the Audit Filter dropdown in the top bar to isolate any of these issues.</i>"
+    ).arg(m_tracks.size()).arg(missingArt).arg(oversizedArt).arg(missingAA)
+     .arg(missingYear).arg(missingType).arg(inconsistentDirs.size()).arg(dupTrackCount);
+
+    QMessageBox::information(this, "Library Audit Summary", summary);
+}
+
+bool TagEditorWidget::isTrackColumnLocked(int trackIdx, int column) const {
+    if (trackIdx < 0 || trackIdx >= m_tracks.size()) return true;
+    const auto& locked = m_tracks[trackIdx].lockedFields;
+    switch (column) {
+        case 1: return locked.contains("title");
+        case 2: return locked.contains("artist");
+        case 3: return locked.contains("album");
+        case 4: return locked.contains("albumType");
+        case 5: return locked.contains("track");
+        case 6: return locked.contains("disc");
+        case 7: return locked.contains("year");
+        case 8: return locked.contains("genre");
+        default: return true;
+    }
+}
+
+void TagEditorWidget::onTreeItemChanged(QTreeWidgetItem* item, int column) {
+    if (m_blockTreeUpdates || !item) return;
+    int idx = item->data(0, Qt::UserRole).toInt();
+    if (idx < 0 || idx >= m_tracks.size()) return;
+    if (column < 1 || column > 8) return;
+
+    QString newVal = item->text(column);
+    TrackEditInfo& track = m_tracks[idx];
+
+    auto getCurrentField = [&]() -> QString* {
+        switch (column) {
+            case 1: return &track.metadata.title;
+            case 2: return &track.metadata.artist;
+            case 3: return &track.metadata.album;
+            case 4: return &track.metadata.albumType;
+            case 5: return &track.metadata.track;
+            case 6: return &track.metadata.discNumber;
+            case 7: return &track.metadata.year;
+            case 8: return &track.metadata.genre;
+            default: return nullptr;
+        }
+    };
+
+    QString* fieldPtr = getCurrentField();
+    if (!fieldPtr || *fieldPtr == newVal) return;
+
+    if (isTrackColumnLocked(idx, column)) {
+        m_blockTreeUpdates = true;
+        item->setText(column, *fieldPtr);
+        m_blockTreeUpdates = false;
+        emit statusChanged("Field is locked — unlock it in the Tags panel to edit.");
+        return;
+    }
+
+    pushUndoState();
+    *fieldPtr = newVal;
+    track.isModified = true;
+
+    m_blockTreeUpdates = true;
+    for (int col = 0; col < 11; ++col) {
+        QFont f = item->font(col);
+        f.setItalic(true);
+        item->setFont(col, f);
+        item->setForeground(col, QBrush(QColor(166, 227, 161)));
+    }
+    m_blockTreeUpdates = false;
+
+    updateStatusLabel();
+    updateFormFromSelection();
+    if (m_rightTabs && m_rightTabs->currentIndex() == 1) updateRenamePreview();
 }
 
 void TagEditorWidget::onTreeItemClicked(QTreeWidgetItem* item, int /*column*/) {
@@ -1002,11 +1428,13 @@ QString TagEditorWidget::computeCommonBaseDir() const {
 void TagEditorWidget::populateTable() {
     QSet<int> prevSelected = selectedTrackIndices();
 
+    m_blockTreeUpdates = true;
     m_treeFiles->blockSignals(true);
     m_treeFiles->clear();
 
     auto populateTrackRow = [](QTreeWidgetItem* item, int trackIdx, const TrackEditInfo& track) {
         QFileInfo info(track.currentPath);
+        item->setFlags(item->flags() | Qt::ItemIsEditable);
         item->setData(0, Qt::UserRole, trackIdx);
         item->setText(0, info.fileName());
         item->setToolTip(0, track.currentPath);
@@ -1111,8 +1539,9 @@ void TagEditorWidget::populateTable() {
     }
 
     m_treeFiles->blockSignals(false);
-    if (!m_currentFilter.isEmpty()) {
-        filterTracks(m_currentFilter);
+    m_blockTreeUpdates = false;
+    if (!m_currentFilter.isEmpty() || m_auditFilter != AuditFilter::None) {
+        applyFiltersToTree();
     }
     updateStatusLabel();
 
@@ -2112,74 +2541,137 @@ void TagEditorWidget::onSaveClicked() {
 }
 
 void TagEditorWidget::saveTagsToDisk() {
+    if (m_isBusy) {
+        emit statusChanged("Please wait for the current operation to finish (or click Cancel).");
+        return;
+    }
     if (modifiedCount() == 0) {
         emit statusChanged("No modified tracks to save.");
         return;
     }
+    startAsyncSave();
+}
 
+void TagEditorWidget::startAsyncSave() {
     emit aboutToSaveFiles();
 
-    int successCount = 0;
-    int failCount = 0;
+    struct SaveJob {
+        int index;
+        QString path;
+        FileMetadata metadata;
+        bool coverChanged;
+        QByteArray coverData;
+        QString coverMimeType;
+    };
 
-    for (auto& track : m_tracks) {
-        if (!track.isModified) continue;
+    QList<SaveJob> jobs;
+    for (int i = 0; i < m_tracks.size(); ++i) {
+        if (!m_tracks[i].isModified) continue;
+        SaveJob job;
+        job.index = i;
+        job.path = m_tracks[i].currentPath;
+        job.metadata = m_tracks[i].metadata;
+        job.coverChanged = m_tracks[i].coverChanged;
+        job.coverData = m_tracks[i].coverData;
+        job.coverMimeType = m_tracks[i].coverMimeType;
+        jobs.append(std::move(job));
+    }
 
-        QString path = track.currentPath;
-        QString ext = QFileInfo(path).suffix().toLower();
+    if (jobs.isEmpty()) return;
 
-        // Primary writer: TagLib 2.x (fast in-process, writes Honeycomb RELEASETYPE + all formats + artwork)
-        bool success = TagLibBackend::writeTags(path, track.metadata, track.coverChanged, track.coverData, track.coverMimeType);
+    const int total = jobs.size();
+    m_cancelRequested.store(false);
+    setBusyUi(true, QString("Saving 0 / %1...").arg(total), total);
 
-        // Fallback to Amifiles native writers if TagLib fails
-        if (!success && ext == "mp3") {
-            success = TagEditorDialog::writeMp3Tags(
-                path, track.metadata.title, track.metadata.artist, track.metadata.album,
-                track.metadata.genre, track.metadata.year, track.metadata.albumArtist,
-                track.metadata.discNumber, track.metadata.compilation,
-                track.coverChanged && track.coverData.isEmpty(), track.coverData, track.coverMimeType,
-                track.metadata.track, track.metadata.trackTotal, track.metadata.discTotal,
-                track.metadata.composer, track.metadata.bpm, track.metadata.comment,
-                track.metadata.lyrics, track.metadata.customTags
-            );
-        } else if (!success && ext == "flac") {
-            success = TagEditorDialog::writeFlacTags(
-                path, track.metadata.title, track.metadata.artist, track.metadata.album,
-                track.metadata.genre, track.metadata.year, track.metadata.albumArtist,
-                track.metadata.discNumber, track.metadata.compilation,
-                track.metadata.track, track.metadata.trackTotal, track.metadata.discTotal,
-                track.metadata.composer, track.metadata.bpm, track.metadata.comment,
-                track.metadata.lyrics, track.metadata.customTags
-            );
-            if (success && track.coverChanged) {
-                if (track.coverData.isEmpty()) {
-                    TagEditorDialog::stripFlacArtwork(path);
-                } else {
-                    TagEditorDialog::writeFlacArtwork(path, track.coverData, track.coverMimeType);
+    QPointer<TagEditorWidget> guard(this);
+    m_workerThread = QThread::create([this, guard, jobs = std::move(jobs), total]() {
+        QList<int> succeededIndices;
+        int failCount = 0;
+        int done = 0;
+
+        for (const auto& job : jobs) {
+            if (m_cancelRequested.load()) break;
+
+            QString ext = QFileInfo(job.path).suffix().toLower();
+            bool success = TagLibBackend::writeTags(job.path, job.metadata, job.coverChanged, job.coverData, job.coverMimeType);
+
+            if (!success && ext == "mp3") {
+                success = TagEditorDialog::writeMp3Tags(
+                    job.path, job.metadata.title, job.metadata.artist, job.metadata.album,
+                    job.metadata.genre, job.metadata.year, job.metadata.albumArtist,
+                    job.metadata.discNumber, job.metadata.compilation,
+                    job.coverChanged && job.coverData.isEmpty(), job.coverData, job.coverMimeType,
+                    job.metadata.track, job.metadata.trackTotal, job.metadata.discTotal,
+                    job.metadata.composer, job.metadata.bpm, job.metadata.comment,
+                    job.metadata.lyrics, job.metadata.customTags
+                );
+            } else if (!success && ext == "flac") {
+                success = TagEditorDialog::writeFlacTags(
+                    job.path, job.metadata.title, job.metadata.artist, job.metadata.album,
+                    job.metadata.genre, job.metadata.year, job.metadata.albumArtist,
+                    job.metadata.discNumber, job.metadata.compilation,
+                    job.metadata.track, job.metadata.trackTotal, job.metadata.discTotal,
+                    job.metadata.composer, job.metadata.bpm, job.metadata.comment,
+                    job.metadata.lyrics, job.metadata.customTags
+                );
+                if (success && job.coverChanged) {
+                    if (job.coverData.isEmpty()) {
+                        TagEditorDialog::stripFlacArtwork(job.path);
+                    } else {
+                        TagEditorDialog::writeFlacArtwork(job.path, job.coverData, job.coverMimeType);
+                    }
                 }
+            }
+
+            if (success) {
+                succeededIndices.append(job.index);
+            } else {
+                failCount++;
+            }
+            done++;
+
+            if (guard && (done % 2 == 0 || done == total)) {
+                QString fname = QFileInfo(job.path).fileName();
+                QMetaObject::invokeMethod(guard, [this, done, total, fname]() {
+                    if (m_progressBar) m_progressBar->setValue(done);
+                    if (m_lblProgress) m_lblProgress->setText(QString("Saving %1/%2: %3").arg(done).arg(total).arg(fname));
+                }, Qt::QueuedConnection);
             }
         }
 
-        if (success) {
-            track.isModified = false;
-            track.coverChanged = false;
-            successCount++;
-        } else {
-            failCount++;
+        bool cancelled = m_cancelRequested.load();
+        if (guard) {
+            QMetaObject::invokeMethod(guard, [this, succeededIndices, failCount, cancelled]() {
+                for (int idx : succeededIndices) {
+                    if (idx >= 0 && idx < m_tracks.size()) {
+                        m_tracks[idx].isModified = false;
+                        m_tracks[idx].coverChanged = false;
+                    }
+                }
+                setBusyUi(false);
+                populateTable();
+                updateFormFromSelection();
+
+                int successCount = succeededIndices.size();
+                if (cancelled) {
+                    emit statusChanged(QString("Save cancelled — %1 file(s) saved before cancellation.").arg(successCount));
+                } else if (failCount > 0) {
+                    QMessageBox::warning(this, "Save Partially Completed",
+                        QString("Saved %1 file(s), failed to save %2 file(s).").arg(successCount).arg(failCount));
+                } else if (successCount > 0) {
+                    emit statusChanged(QString("Saved metadata for %1 file(s) to disk.").arg(successCount));
+                }
+            }, Qt::QueuedConnection);
         }
-    }
+    });
 
-    populateTable();
-    updateFormFromSelection();
-
-    if (failCount > 0) {
-        QMessageBox::warning(this, "Save Partially Completed",
-            QString("Saved %1 file(s), failed to save %2 file(s).").arg(successCount).arg(failCount));
-    } else if (successCount > 0) {
-        emit statusChanged(QString("Saved metadata for %1 file(s) to disk.").arg(successCount));
-        QMessageBox::information(this, "Tags Saved",
-            QString("Successfully saved metadata for %1 file(s) on disk.").arg(successCount));
-    }
+    connect(m_workerThread, &QThread::finished, this, [this]() {
+        if (m_workerThread) {
+            m_workerThread->deleteLater();
+            m_workerThread = nullptr;
+        }
+    });
+    m_workerThread->start();
 }
 
 void TagEditorWidget::onQuickActionTriggered() {
@@ -3006,6 +3498,9 @@ void TagEditorWidget::onTableContextMenuRequested(const QPoint& pos) {
 
     QAction* actAutoDisc = menu.addAction("💿 Auto-Set Disc # from Folder Name");
     QAction* actAutoNumFolder = menu.addAction("🔢 Auto-Number Tracks Per Folder");
+    QAction* actImportList = menu.addAction("📋 Import Tracklist / CUE Sheet...");
+    QAction* actEmbedArt = menu.addAction("🖼️ Embed Folder Artwork (cover.jpg → Tags)");
+    QAction* actExportArt = menu.addAction("🖼️ Export Artwork to Folder (Tags → cover.jpg)");
     QAction* actOnline = menu.addAction("🌐 Fetch Online Metadata");
     QAction* actReplayGain = menu.addAction("🔊 Scan ReplayGain (ffmpeg)");
     QAction* actAcoustID = menu.addAction("🎧 Scan AcoustID Fingerprint");
@@ -3018,6 +3513,9 @@ void TagEditorWidget::onTableContextMenuRequested(const QPoint& pos) {
     connect(actPaste, &QAction::triggered, this, &TagEditorWidget::onPasteTags);
     connect(actAutoDisc, &QAction::triggered, this, &TagEditorWidget::onAutoSetDiscFromFolder);
     connect(actAutoNumFolder, &QAction::triggered, this, &TagEditorWidget::onAutoNumberPerFolder);
+    connect(actImportList, &QAction::triggered, this, &TagEditorWidget::onImportTracklist);
+    connect(actEmbedArt, &QAction::triggered, this, &TagEditorWidget::onEmbedFolderArtwork);
+    connect(actExportArt, &QAction::triggered, this, &TagEditorWidget::onExportFolderArtwork);
     connect(actOnline, &QAction::triggered, this, &TagEditorWidget::onOnlineScrape);
     connect(actReplayGain, &QAction::triggered, this, &TagEditorWidget::onScanReplayGain);
     connect(actAcoustID, &QAction::triggered, this, &TagEditorWidget::onAcoustIdScan);
@@ -3183,17 +3681,37 @@ void TagEditorWidget::setupRenameTab(QWidget* parent) {
     lay->addWidget(hint);
 
     QFormLayout* form = new QFormLayout();
+    QHBoxLayout* renamePatLay = new QHBoxLayout();
     m_comboRenamePattern = new QComboBox(parent);
     m_comboRenamePattern->setEditable(true);
-    m_comboRenamePattern->addItems({
-        "%track% - %title%",
-        "%track% - %artist% - %title%",
-        "%disc%-%track% %title%",
-        "%albumartist%/%year% - %album%/%track% - %title%",
-        "%albumartist%/%album%/CD%disc%/%track% - %title%",
-        "%albumartist%/[%albumtype%] %year% - %album%/%track% - %title%"
-    });
-    form->addRow("Pattern:", m_comboRenamePattern);
+    {
+        QSettings settings("Tagsmith", "Tagsmith");
+        QStringList presets = settings.value("presets/renamePatterns").toStringList();
+        if (presets.isEmpty()) {
+            presets = {
+                "%track% - %title%",
+                "%track% - %artist% - %title%",
+                "%disc%-%track% %title%",
+                "%albumartist%/%year% - %album%/%track% - %title%",
+                "%albumartist%/%album%/CD%disc%/%track% - %title%",
+                "%albumartist%/[%albumtype%] %year% - %album%/%track% - %title%"
+            };
+        }
+        m_comboRenamePattern->addItems(presets);
+    }
+    QPushButton* btnSaveRenamePreset = new QPushButton("+", parent);
+    btnSaveRenamePreset->setFixedWidth(30);
+    btnSaveRenamePreset->setToolTip("Save current pattern as a preset");
+    QPushButton* btnDelRenamePreset = new QPushButton("-", parent);
+    btnDelRenamePreset->setFixedWidth(30);
+    btnDelRenamePreset->setToolTip("Remove selected pattern preset");
+    renamePatLay->addWidget(m_comboRenamePattern, 1);
+    renamePatLay->addWidget(btnSaveRenamePreset);
+    renamePatLay->addWidget(btnDelRenamePreset);
+    form->addRow("Pattern:", renamePatLay);
+
+    connect(btnSaveRenamePreset, &QPushButton::clicked, this, &TagEditorWidget::onSaveRenamePreset);
+    connect(btnDelRenamePreset, &QPushButton::clicked, this, &TagEditorWidget::onDeleteRenamePreset);
 
     QHBoxLayout* baseDirLay = new QHBoxLayout();
     m_editOrganizeBaseDir = new QLineEdit(parent);
@@ -3413,17 +3931,35 @@ void TagEditorWidget::setupGenerateTab(QWidget* parent) {
     patLay->addWidget(new QLabel("Pattern:", parent));
     m_comboGenPattern = new QComboBox(parent);
     m_comboGenPattern->setEditable(true);
-    m_comboGenPattern->addItems({
-        "%track% - %title%",
-        "%track% - %artist% - %title%",
-        "%artist% - %title%",
-        "%track%. %title%",
-        "%disc%-%track% %title%",
-        "%artist%/%album%/%track% - %title%",
-        "%artist%/%year% - %album%/%track% - %title%"
-    });
+    {
+        QSettings settings("Tagsmith", "Tagsmith");
+        QStringList presets = settings.value("presets/generatePatterns").toStringList();
+        if (presets.isEmpty()) {
+            presets = {
+                "%track% - %title%",
+                "%track% - %artist% - %title%",
+                "%artist% - %title%",
+                "%track%. %title%",
+                "%disc%-%track% %title%",
+                "%artist%/%album%/%track% - %title%",
+                "%artist%/%year% - %album%/%track% - %title%"
+            };
+        }
+        m_comboGenPattern->addItems(presets);
+    }
+    QPushButton* btnSaveGenPreset = new QPushButton("+", parent);
+    btnSaveGenPreset->setFixedWidth(30);
+    btnSaveGenPreset->setToolTip("Save current pattern as a preset");
+    QPushButton* btnDelGenPreset = new QPushButton("-", parent);
+    btnDelGenPreset->setFixedWidth(30);
+    btnDelGenPreset->setToolTip("Remove selected pattern preset");
     patLay->addWidget(m_comboGenPattern, 1);
+    patLay->addWidget(btnSaveGenPreset);
+    patLay->addWidget(btnDelGenPreset);
     lay->addLayout(patLay);
+
+    connect(btnSaveGenPreset, &QPushButton::clicked, this, &TagEditorWidget::onSaveGeneratePreset);
+    connect(btnDelGenPreset, &QPushButton::clicked, this, &TagEditorWidget::onDeleteGeneratePreset);
 
     m_tableGenPreview = new QTableWidget(parent);
     m_tableGenPreview->setColumnCount(6);
@@ -3572,6 +4108,33 @@ void TagEditorWidget::setupTransformTab(QWidget* parent) {
     lay->setContentsMargins(10, 10, 10, 10);
     lay->setSpacing(10);
 
+    // Group 0: Saved Action Chains (Batch Recipes)
+    QGroupBox* chainGroup = new QGroupBox("Saved Action Chains (Batch Recipes)", inner);
+    QVBoxLayout* chainLay = new QVBoxLayout(chainGroup);
+    QHBoxLayout* chainRow = new QHBoxLayout();
+    m_comboActionChain = new QComboBox(chainGroup);
+    loadActionChains();
+    refreshActionChainCombo();
+
+    QPushButton* btnRunChain = new QPushButton("▶ Run", chainGroup);
+    btnRunChain->setStyleSheet("QPushButton { background-color: #a6e3a1; color: #11111b; font-weight: bold; }"
+                               "QPushButton:hover { background-color: #94e2d5; }");
+    QPushButton* btnEditChain = new QPushButton("Edit / New...", chainGroup);
+    QPushButton* btnDelChain = new QPushButton("🗑", chainGroup);
+    btnDelChain->setFixedWidth(32);
+    btnDelChain->setToolTip("Delete selected action chain");
+
+    chainRow->addWidget(m_comboActionChain, 1);
+    chainRow->addWidget(btnRunChain);
+    chainRow->addWidget(btnEditChain);
+    chainRow->addWidget(btnDelChain);
+    chainLay->addLayout(chainRow);
+    lay->addWidget(chainGroup);
+
+    connect(btnRunChain, &QPushButton::clicked, this, &TagEditorWidget::onRunActionChain);
+    connect(btnEditChain, &QPushButton::clicked, this, &TagEditorWidget::onEditActionChain);
+    connect(btnDelChain, &QPushButton::clicked, this, &TagEditorWidget::onDeleteActionChain);
+
     // Group 1: Find & Replace
     QGroupBox* frGroup = new QGroupBox("Find & Replace (with Regex)", inner);
     QFormLayout* frForm = new QFormLayout(frGroup);
@@ -3602,17 +4165,26 @@ void TagEditorWidget::setupTransformTab(QWidget* parent) {
 
     connect(btnReplace, &QPushButton::clicked, this, &TagEditorWidget::onApplyFindReplace);
 
-    // Group 2: Multi-Disc & Numbering
-    QGroupBox* discGroup = new QGroupBox("Multi-Disc & Folder Automation", inner);
+    // Group 2: Multi-Disc, Folder & Artwork Automation
+    QGroupBox* discGroup = new QGroupBox("Multi-Disc, Folder & Artwork Automation", inner);
     QVBoxLayout* discLay = new QVBoxLayout(discGroup);
     QPushButton* btnAutoDisc = new QPushButton("💿 Auto-Set Disc # from Folder (CD1/CD2)", discGroup);
     QPushButton* btnAutoNumFolder = new QPushButton("🔢 Auto-Number Tracks Per Folder (1..N each)", discGroup);
+    QPushButton* btnEmbedArt = new QPushButton("🖼️ Embed Folder Artwork (cover.jpg → Tags)", discGroup);
+    QPushButton* btnExportArt = new QPushButton("🖼️ Export Artwork to Folder (Tags → cover.jpg)", discGroup);
+    QPushButton* btnImportList = new QPushButton("📋 Import Tracklist / CUE Sheet...", discGroup);
     discLay->addWidget(btnAutoDisc);
     discLay->addWidget(btnAutoNumFolder);
+    discLay->addWidget(btnEmbedArt);
+    discLay->addWidget(btnExportArt);
+    discLay->addWidget(btnImportList);
     lay->addWidget(discGroup);
 
     connect(btnAutoDisc, &QPushButton::clicked, this, &TagEditorWidget::onAutoSetDiscFromFolder);
     connect(btnAutoNumFolder, &QPushButton::clicked, this, &TagEditorWidget::onAutoNumberPerFolder);
+    connect(btnEmbedArt, &QPushButton::clicked, this, &TagEditorWidget::onEmbedFolderArtwork);
+    connect(btnExportArt, &QPushButton::clicked, this, &TagEditorWidget::onExportFolderArtwork);
+    connect(btnImportList, &QPushButton::clicked, this, &TagEditorWidget::onImportTracklist);
 
     // Group 3: Quick Casing & Cleanup
     QGroupBox* cleanGroup = new QGroupBox("One-Click Tag Transformations", inner);
@@ -3621,7 +4193,7 @@ void TagEditorWidget::setupTransformTab(QWidget* parent) {
     auto addTransformBtn = [&](const QString& label, const QString& id, int r, int c) {
         QPushButton* b = new QPushButton(label, cleanGroup);
         grid->addWidget(b, r, c);
-        connect(b, &QPushButton::clicked, this, [this, id]() { applyBatchTransform(id); });
+        connect(b, &QPushButton::clicked, this, [this, id]() { applyBatchTransform(id, true); });
     };
 
     addTransformBtn("Title Case", "title_case", 0, 0);
@@ -3700,10 +4272,12 @@ void TagEditorWidget::onApplyFindReplace() {
     emit statusChanged(QString("Find & Replace updated %1 track(s).").arg(modifiedTracks));
 }
 
-void TagEditorWidget::applyBatchTransform(const QString& actionId) {
+void TagEditorWidget::applyBatchTransform(const QString& actionId, bool pushUndo) {
     QSet<int> selectedRows = selectedTrackIndices();
     if (selectedRows.isEmpty()) {
-        QMessageBox::warning(this, "No Selection", "Please select one or more tracks or a folder first.");
+        if (pushUndo) {
+            QMessageBox::warning(this, "No Selection", "Please select one or more tracks or a folder first.");
+        }
         return;
     }
 
@@ -3721,7 +4295,7 @@ void TagEditorWidget::applyBatchTransform(const QString& actionId) {
         return s;
     };
 
-    pushUndoState();
+    if (pushUndo) pushUndoState();
     int updated = 0;
     for (int row : selectedRows) {
         TrackEditInfo& t = m_tracks[row];
@@ -3772,6 +4346,618 @@ void TagEditorWidget::applyBatchTransform(const QString& actionId) {
             if (!t.lockedFields.contains("albumArtist")) { t.metadata.albumArtist = t.metadata.artist; changed = true; }
         } else if (actionId == "trim_whitespaces") {
             transformTextFields([](const QString& s) { return s.trimmed(); });
+        } else if (actionId == "optimize_artwork_600") {
+            if (!t.lockedFields.contains("artwork") && !t.coverData.isEmpty()) {
+                QImage img;
+                if (img.loadFromData(t.coverData) && (img.width() > 600 || img.height() > 600 || t.coverData.size() > 300 * 1024)) {
+                    QImage scaled = (img.width() > 600 || img.height() > 600)
+                        ? img.scaled(600, 600, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                        : img;
+                    QByteArray optData;
+                    QBuffer buf(&optData);
+                    buf.open(QIODevice::WriteOnly);
+                    if (scaled.save(&buf, "JPG", 85) && optData.size() < t.coverData.size()) {
+                        t.coverData = optData;
+                        t.coverMimeType = "image/jpeg";
+                        t.coverChanged = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if (changed) {
+            t.isModified = true;
+            updated++;
+        }
+    }
+
+    if (pushUndo) {
+        populateTable();
+        updateFormFromSelection();
+        emit statusChanged(QString("Applied transform to %1 track(s).").arg(updated));
+    }
+}
+
+// ============================================================================
+// Saved Presets (Rename & Generate) + Action Chains (Batch Recipes)
+// ============================================================================
+
+void TagEditorWidget::onSaveRenamePreset() {
+    QString text = m_comboRenamePattern->currentText().trimmed();
+    if (text.isEmpty()) return;
+    if (m_comboRenamePattern->findText(text) == -1) {
+        m_comboRenamePattern->addItem(text);
+    }
+    QStringList all;
+    for (int i = 0; i < m_comboRenamePattern->count(); ++i) all.append(m_comboRenamePattern->itemText(i));
+    QSettings settings("Tagsmith", "Tagsmith");
+    settings.setValue("presets/renamePatterns", all);
+    emit statusChanged("Saved Rename/Organize pattern preset: " + text);
+}
+
+void TagEditorWidget::onDeleteRenamePreset() {
+    int idx = m_comboRenamePattern->currentIndex();
+    if (idx < 0 || m_comboRenamePattern->count() <= 1) return;
+    m_comboRenamePattern->removeItem(idx);
+    QStringList all;
+    for (int i = 0; i < m_comboRenamePattern->count(); ++i) all.append(m_comboRenamePattern->itemText(i));
+    QSettings settings("Tagsmith", "Tagsmith");
+    settings.setValue("presets/renamePatterns", all);
+    emit statusChanged("Removed Rename/Organize pattern preset.");
+}
+
+void TagEditorWidget::onSaveGeneratePreset() {
+    QString text = m_comboGenPattern->currentText().trimmed();
+    if (text.isEmpty()) return;
+    if (m_comboGenPattern->findText(text) == -1) {
+        m_comboGenPattern->addItem(text);
+    }
+    QStringList all;
+    for (int i = 0; i < m_comboGenPattern->count(); ++i) all.append(m_comboGenPattern->itemText(i));
+    QSettings settings("Tagsmith", "Tagsmith");
+    settings.setValue("presets/generatePatterns", all);
+    emit statusChanged("Saved Generate pattern preset: " + text);
+}
+
+void TagEditorWidget::onDeleteGeneratePreset() {
+    int idx = m_comboGenPattern->currentIndex();
+    if (idx < 0 || m_comboGenPattern->count() <= 1) return;
+    m_comboGenPattern->removeItem(idx);
+    QStringList all;
+    for (int i = 0; i < m_comboGenPattern->count(); ++i) all.append(m_comboGenPattern->itemText(i));
+    QSettings settings("Tagsmith", "Tagsmith");
+    settings.setValue("presets/generatePatterns", all);
+    emit statusChanged("Removed Generate pattern preset.");
+}
+
+static QList<QPair<QString, QString>> availableChainSteps() {
+    return {
+        {"trim_whitespaces", "Trim Whitespace"},
+        {"clean_underscores", "Clean '_' and '%20'"},
+        {"strip_track_numbers", "Strip Track # Prefix from Title"},
+        {"title_case", "Title Case"},
+        {"sentence_case", "Sentence case"},
+        {"upper_case", "UPPERCASE"},
+        {"lower_case", "lowercase"},
+        {"swap_artist_title", "Swap Artist ↔ Title"},
+        {"copy_artist_albumartist", "Copy Artist → Album Artist"},
+        {"various_artists", "Set Album Artist = Various Artists"},
+        {"auto_disc_from_folder", "Auto-Set Disc # from Folder (CD1/CD2)"},
+        {"auto_number_per_folder", "Auto-Number Tracks Per Folder (1..N)"},
+        {"embed_folder_artwork", "Embed Folder Artwork (cover.jpg, missing only)"},
+        {"optimize_artwork_600", "Optimize Artwork (max 600px JPEG 85%)"}
+    };
+}
+
+static QString stepLabelForId(const QString& id) {
+    for (const auto& p : availableChainSteps()) {
+        if (p.first == id) return p.second;
+    }
+    return id;
+}
+
+void TagEditorWidget::loadActionChains() {
+    m_actionChains.clear();
+    QSettings settings("Tagsmith", "Tagsmith");
+    QByteArray raw = settings.value("presets/actionChainsJson").toByteArray();
+    if (!raw.isEmpty()) {
+        QJsonDocument doc = QJsonDocument::fromJson(raw);
+        if (doc.isArray()) {
+            for (const QJsonValue& v : doc.array()) {
+                QJsonObject obj = v.toObject();
+                ActionChain ch;
+                ch.name = obj["name"].toString();
+                for (const QJsonValue& s : obj["steps"].toArray()) {
+                    ch.steps.append(s.toString());
+                }
+                if (!ch.name.isEmpty() && !ch.steps.isEmpty()) {
+                    m_actionChains.append(ch);
+                }
+            }
+        }
+    }
+
+    if (m_actionChains.isEmpty()) {
+        m_actionChains.append({"Standard Album Cleanup", {
+            "trim_whitespaces", "clean_underscores", "title_case",
+            "auto_disc_from_folder", "auto_number_per_folder"
+        }});
+        m_actionChains.append({"Compilation Prep", {
+            "trim_whitespaces", "various_artists", "strip_track_numbers", "auto_number_per_folder"
+        }});
+        m_actionChains.append({"Quick Title & Art Polish", {
+            "trim_whitespaces", "clean_underscores", "strip_track_numbers",
+            "embed_folder_artwork", "optimize_artwork_600"
+        }});
+    }
+}
+
+void TagEditorWidget::saveActionChains() {
+    QJsonArray arr;
+    for (const auto& ch : m_actionChains) {
+        QJsonObject obj;
+        obj["name"] = ch.name;
+        QJsonArray steps;
+        for (const QString& s : ch.steps) steps.append(s);
+        obj["steps"] = steps;
+        arr.append(obj);
+    }
+    QSettings settings("Tagsmith", "Tagsmith");
+    settings.setValue("presets/actionChainsJson", QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+
+void TagEditorWidget::refreshActionChainCombo() {
+    if (!m_comboActionChain) return;
+    QString current = m_comboActionChain->currentText();
+    m_comboActionChain->clear();
+    for (const auto& ch : m_actionChains) {
+        m_comboActionChain->addItem(ch.name);
+    }
+    int idx = m_comboActionChain->findText(current);
+    if (idx >= 0) m_comboActionChain->setCurrentIndex(idx);
+}
+
+void TagEditorWidget::onRunActionChain() {
+    int chainIdx = m_comboActionChain ? m_comboActionChain->currentIndex() : -1;
+    if (chainIdx < 0 || chainIdx >= m_actionChains.size()) return;
+
+    QSet<int> selectedRows = selectedTrackIndices();
+    if (selectedRows.isEmpty()) {
+        QMessageBox::warning(this, "No Selection", "Please select one or more tracks or a folder before running an action chain.");
+        return;
+    }
+
+    const ActionChain& chain = m_actionChains[chainIdx];
+    pushUndoState();
+
+    for (const QString& step : chain.steps) {
+        if (step == "auto_disc_from_folder") {
+            QRegularExpression discRe("(?:^|[\\s_\\-\\(\\[])(?:cd|disc|disk)[\\s_\\-\\.]*0*(\\d+)(?:$|[\\s_\\-\\)\\]])",
+                                      QRegularExpression::CaseInsensitiveOption);
+            QMap<QString, int> maxDiscPerParent;
+            QMap<int, int> detectedDisc;
+            for (int idx : selectedRows) {
+                QFileInfo fi(m_tracks[idx].currentPath);
+                QRegularExpressionMatch m = discRe.match(fi.dir().dirName());
+                if (m.hasMatch()) {
+                    int dn = m.captured(1).toInt();
+                    if (dn > 0) {
+                        detectedDisc[idx] = dn;
+                        QDir p = fi.dir(); p.cdUp();
+                        if (dn > maxDiscPerParent.value(p.absolutePath(), 0)) maxDiscPerParent[p.absolutePath()] = dn;
+                    }
+                }
+            }
+            for (auto it = detectedDisc.constBegin(); it != detectedDisc.constEnd(); ++it) {
+                TrackEditInfo& t = m_tracks[it.key()];
+                QDir p = QFileInfo(t.currentPath).dir(); p.cdUp();
+                int totalDiscs = maxDiscPerParent.value(p.absolutePath(), it.value());
+                bool changed = false;
+                if (!t.lockedFields.contains("disc")) { t.metadata.discNumber = QString::number(it.value()); changed = true; }
+                if (!t.lockedFields.contains("discTotal") && totalDiscs > 1) { t.metadata.discTotal = QString::number(totalDiscs); changed = true; }
+                if (changed) t.isModified = true;
+            }
+        } else if (step == "auto_number_per_folder") {
+            QList<int> sorted = selectedTrackIndicesSorted();
+            QMap<QString, QList<int>> byDir;
+            QStringList dirOrder;
+            for (int idx : sorted) {
+                QString d = QFileInfo(m_tracks[idx].currentPath).absolutePath();
+                if (!byDir.contains(d)) dirOrder.append(d);
+                byDir[d].append(idx);
+            }
+            for (const QString& d : dirOrder) {
+                const QList<int>& list = byDir[d];
+                int total = list.size();
+                for (int i = 0; i < total; ++i) {
+                    TrackEditInfo& t = m_tracks[list[i]];
+                    bool changed = false;
+                    if (!t.lockedFields.contains("track")) { t.metadata.track = QString("%1").arg(i + 1, 2, 10, QChar('0')); changed = true; }
+                    if (!t.lockedFields.contains("trackTotal")) { t.metadata.trackTotal = QString("%1").arg(total, 2, 10, QChar('0')); changed = true; }
+                    if (changed) t.isModified = true;
+                }
+            }
+        } else if (step == "embed_folder_artwork") {
+            runEmbedFolderArtworkInternal(selectedRows, false);
+        } else {
+            applyBatchTransform(step, false);
+        }
+    }
+
+    populateTable();
+    updateFormFromSelection();
+    emit statusChanged(QString("Ran action chain '%1' (%2 steps) on %3 track(s).")
+        .arg(chain.name).arg(chain.steps.size()).arg(selectedRows.size()));
+}
+
+void TagEditorWidget::onEditActionChain() {
+    int currentIdx = m_comboActionChain ? m_comboActionChain->currentIndex() : -1;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Action Chain Editor");
+    dlg.resize(640, 440);
+    dlg.setStyleSheet(
+        "QDialog { background-color: #1e1e2e; color: #cdd6f4; }"
+        "QListWidget { background-color: #11111b; color: #cdd6f4; border: 1px solid #313244; border-radius: 4px; }"
+        "QLineEdit { background-color: #313244; color: #cdd6f4; border: 1px solid #45475a; border-radius: 4px; padding: 4px 8px; }"
+        "QPushButton { background-color: #313244; color: #cdd6f4; border: 1px solid #45475a; border-radius: 4px; padding: 5px 10px; font-weight: bold; }"
+        "QPushButton:hover { background-color: #45475a; }"
+    );
+
+    QVBoxLayout* mainLay = new QVBoxLayout(&dlg);
+    QHBoxLayout* nameLay = new QHBoxLayout();
+    nameLay->addWidget(new QLabel("Chain Name:", &dlg));
+    QLineEdit* editName = new QLineEdit(&dlg);
+    if (currentIdx >= 0 && currentIdx < m_actionChains.size()) {
+        editName->setText(m_actionChains[currentIdx].name);
+    } else {
+        editName->setPlaceholderText("e.g. Vinyl Rip Cleanup");
+    }
+    nameLay->addWidget(editName, 1);
+    mainLay->addLayout(nameLay);
+
+    QHBoxLayout* listsLay = new QHBoxLayout();
+    QVBoxLayout* leftCol = new QVBoxLayout();
+    leftCol->addWidget(new QLabel("Available Steps:", &dlg));
+    QListWidget* listAvail = new QListWidget(&dlg);
+    for (const auto& p : availableChainSteps()) {
+        QListWidgetItem* it = new QListWidgetItem(p.second, listAvail);
+        it->setData(Qt::UserRole, p.first);
+    }
+    leftCol->addWidget(listAvail);
+
+    QVBoxLayout* midBtns = new QVBoxLayout();
+    midBtns->addStretch();
+    QPushButton* btnAdd = new QPushButton("Add →", &dlg);
+    QPushButton* btnRem = new QPushButton("← Remove", &dlg);
+    QPushButton* btnUp = new QPushButton("↑ Up", &dlg);
+    QPushButton* btnDown = new QPushButton("↓ Down", &dlg);
+    midBtns->addWidget(btnAdd);
+    midBtns->addWidget(btnRem);
+    midBtns->addSpacing(12);
+    midBtns->addWidget(btnUp);
+    midBtns->addWidget(btnDown);
+    midBtns->addStretch();
+
+    QVBoxLayout* rightCol = new QVBoxLayout();
+    rightCol->addWidget(new QLabel("Steps in Chain (executed in order):", &dlg));
+    QListWidget* listChosen = new QListWidget(&dlg);
+    if (currentIdx >= 0 && currentIdx < m_actionChains.size()) {
+        for (const QString& stepId : m_actionChains[currentIdx].steps) {
+            QListWidgetItem* it = new QListWidgetItem(stepLabelForId(stepId), listChosen);
+            it->setData(Qt::UserRole, stepId);
+        }
+    }
+    rightCol->addWidget(listChosen);
+
+    listsLay->addLayout(leftCol, 1);
+    listsLay->addLayout(midBtns);
+    listsLay->addLayout(rightCol, 1);
+    mainLay->addLayout(listsLay, 1);
+
+    QHBoxLayout* botBtns = new QHBoxLayout();
+    botBtns->addStretch();
+    QPushButton* btnCancel = new QPushButton("Cancel", &dlg);
+    QPushButton* btnSave = new QPushButton("Save Chain", &dlg);
+    btnSave->setStyleSheet("QPushButton { background-color: #a6e3a1; color: #11111b; font-weight: bold; }");
+    botBtns->addWidget(btnCancel);
+    botBtns->addWidget(btnSave);
+    mainLay->addLayout(botBtns);
+
+    connect(btnAdd, &QPushButton::clicked, &dlg, [&]() {
+        QListWidgetItem* cur = listAvail->currentItem();
+        if (!cur) return;
+        QListWidgetItem* copy = new QListWidgetItem(cur->text(), listChosen);
+        copy->setData(Qt::UserRole, cur->data(Qt::UserRole));
+    });
+    connect(listAvail, &QListWidget::itemDoubleClicked, &dlg, [&](QListWidgetItem* cur) {
+        if (!cur) return;
+        QListWidgetItem* copy = new QListWidgetItem(cur->text(), listChosen);
+        copy->setData(Qt::UserRole, cur->data(Qt::UserRole));
+    });
+    connect(btnRem, &QPushButton::clicked, &dlg, [&]() {
+        int r = listChosen->currentRow();
+        if (r >= 0) delete listChosen->takeItem(r);
+    });
+    connect(btnUp, &QPushButton::clicked, &dlg, [&]() {
+        int r = listChosen->currentRow();
+        if (r > 0) {
+            QListWidgetItem* it = listChosen->takeItem(r);
+            listChosen->insertItem(r - 1, it);
+            listChosen->setCurrentRow(r - 1);
+        }
+    });
+    connect(btnDown, &QPushButton::clicked, &dlg, [&]() {
+        int r = listChosen->currentRow();
+        if (r >= 0 && r + 1 < listChosen->count()) {
+            QListWidgetItem* it = listChosen->takeItem(r);
+            listChosen->insertItem(r + 1, it);
+            listChosen->setCurrentRow(r + 1);
+        }
+    });
+    connect(btnCancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(btnSave, &QPushButton::clicked, &dlg, [&]() {
+        if (editName->text().trimmed().isEmpty() || listChosen->count() == 0) {
+            QMessageBox::warning(&dlg, "Invalid Chain", "Please enter a name and add at least one step.");
+            return;
+        }
+        dlg.accept();
+    });
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    ActionChain updated;
+    updated.name = editName->text().trimmed();
+    for (int i = 0; i < listChosen->count(); ++i) {
+        updated.steps.append(listChosen->item(i)->data(Qt::UserRole).toString());
+    }
+
+    int existing = -1;
+    for (int i = 0; i < m_actionChains.size(); ++i) {
+        if (m_actionChains[i].name.compare(updated.name, Qt::CaseInsensitive) == 0) {
+            existing = i;
+            break;
+        }
+    }
+    if (existing >= 0) {
+        m_actionChains[existing] = updated;
+    } else {
+        m_actionChains.append(updated);
+    }
+
+    saveActionChains();
+    refreshActionChainCombo();
+    m_comboActionChain->setCurrentText(updated.name);
+    emit statusChanged("Saved action chain: " + updated.name);
+}
+
+void TagEditorWidget::onDeleteActionChain() {
+    int idx = m_comboActionChain ? m_comboActionChain->currentIndex() : -1;
+    if (idx < 0 || idx >= m_actionChains.size()) return;
+    QString name = m_actionChains[idx].name;
+    m_actionChains.removeAt(idx);
+    saveActionChains();
+    refreshActionChainCombo();
+    emit statusChanged("Deleted action chain: " + name);
+}
+
+// ============================================================================
+// Folder Artwork Batch Sync (cover.jpg / folder.jpg)
+// ============================================================================
+
+static QString findCoverFileInDir(const QString& dirPath) {
+    static const QStringList preferred = {
+        "cover.jpg", "cover.jpeg", "cover.png",
+        "folder.jpg", "folder.jpeg", "folder.png",
+        "front.jpg", "front.jpeg", "front.png"
+    };
+    QDir dir(dirPath);
+    QStringList files = dir.entryList(QStringList() << "*.jpg" << "*.jpeg" << "*.png", QDir::Files);
+    for (const QString& want : preferred) {
+        for (const QString& f : files) {
+            if (f.compare(want, Qt::CaseInsensitive) == 0) {
+                return dir.filePath(f);
+            }
+        }
+    }
+    return QString();
+}
+
+int TagEditorWidget::runEmbedFolderArtworkInternal(const QSet<int>& target, bool overwriteExisting) {
+    QMap<QString, QPair<QByteArray, QString>> dirCoverCache;
+    int updated = 0;
+
+    for (int idx : target) {
+        TrackEditInfo& t = m_tracks[idx];
+        if (t.lockedFields.contains("artwork")) continue;
+        if (!overwriteExisting && !t.coverData.isEmpty()) continue;
+
+        QString dir = QFileInfo(t.currentPath).absolutePath();
+        if (!dirCoverCache.contains(dir)) {
+            QString coverPath = findCoverFileInDir(dir);
+            if (!coverPath.isEmpty()) {
+                QFile f(coverPath);
+                if (f.open(QIODevice::ReadOnly)) {
+                    QByteArray data = f.readAll();
+                    QString mime = coverPath.endsWith(".png", Qt::CaseInsensitive) ? "image/png" : "image/jpeg";
+                    dirCoverCache[dir] = {data, mime};
+                } else {
+                    dirCoverCache[dir] = {QByteArray(), QString()};
+                }
+            } else {
+                dirCoverCache[dir] = {QByteArray(), QString()};
+            }
+        }
+
+        const auto& cached = dirCoverCache[dir];
+        if (!cached.first.isEmpty()) {
+            t.coverData = cached.first;
+            t.coverMimeType = cached.second;
+            t.coverChanged = true;
+            t.isModified = true;
+            updated++;
+        }
+    }
+    return updated;
+}
+
+void TagEditorWidget::onEmbedFolderArtwork() {
+    if (m_tracks.isEmpty()) return;
+    QSet<int> target = selectedTrackIndices();
+    if (target.isEmpty()) {
+        for (int i = 0; i < m_tracks.size(); ++i) target.insert(i);
+    }
+
+    auto reply = QMessageBox::question(
+        this,
+        "Embed Folder Artwork",
+        QString("Search album folders for cover.jpg / folder.jpg / front.jpg across %1 track(s).\n\n"
+                "Overwrite tracks that already have embedded artwork?\n"
+                "(Click 'No' to only fill tracks missing cover art.)").arg(target.size()),
+        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+        QMessageBox::No
+    );
+    if (reply == QMessageBox::Cancel) return;
+    bool overwrite = (reply == QMessageBox::Yes);
+
+    pushUndoState();
+    int updated = runEmbedFolderArtworkInternal(target, overwrite);
+    populateTable();
+    updateFormFromSelection();
+
+    if (updated > 0) {
+        emit statusChanged(QString("Embedded folder cover art into %1 track(s). Click Save to write to disk.").arg(updated));
+    } else {
+        QMessageBox::information(this, "Embed Folder Artwork",
+            "No tracks were updated (no cover.jpg/folder.jpg/front.jpg found, or tracks already had artwork).");
+    }
+}
+
+void TagEditorWidget::onExportFolderArtwork() {
+    if (m_tracks.isEmpty()) return;
+    QSet<int> target = selectedTrackIndices();
+    if (target.isEmpty()) {
+        for (int i = 0; i < m_tracks.size(); ++i) target.insert(i);
+    }
+
+    // Collect first artwork per directory
+    QMap<QString, QPair<QByteArray, QString>> artByDir;
+    for (int idx : target) {
+        const TrackEditInfo& t = m_tracks[idx];
+        if (t.coverData.isEmpty()) continue;
+        QString dir = QFileInfo(t.currentPath).absolutePath();
+        if (!artByDir.contains(dir)) {
+            artByDir[dir] = {t.coverData, t.coverMimeType};
+        }
+    }
+
+    if (artByDir.isEmpty()) {
+        QMessageBox::information(this, "Export Folder Artwork", "None of the selected tracks contain embedded artwork.");
+        return;
+    }
+
+    auto reply = QMessageBox::question(
+        this,
+        "Export Artwork to Folders",
+        QString("Export embedded artwork to cover.jpg / cover.png in %1 album folder(s).\n\n"
+                "Overwrite existing cover files if already present?").arg(artByDir.size()),
+        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+        QMessageBox::No
+    );
+    if (reply == QMessageBox::Cancel) return;
+    bool overwrite = (reply == QMessageBox::Yes);
+
+    int exported = 0;
+    int skipped = 0;
+    for (auto it = artByDir.constBegin(); it != artByDir.constEnd(); ++it) {
+        QString ext = (it.value().second == "image/png") ? ".png" : ".jpg";
+        QString outPath = QDir(it.key()).filePath("cover" + ext);
+        if (!overwrite && QFile::exists(outPath)) {
+            skipped++;
+            continue;
+        }
+        QFile f(outPath);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(it.value().first);
+            exported++;
+        } else {
+            skipped++;
+        }
+    }
+
+    emit statusChanged(QString("Exported cover art to %1 folder(s) (%2 skipped).").arg(exported).arg(skipped));
+    QMessageBox::information(this, "Export Complete",
+        QString("Exported cover artwork to %1 folder(s).\nSkipped: %2").arg(exported).arg(skipped));
+}
+
+// ============================================================================
+// Tracklist / CUE Sheet Import
+// ============================================================================
+
+void TagEditorWidget::onImportTracklist() {
+    if (m_tracks.isEmpty()) {
+        QMessageBox::information(this, "Import Tracklist / CUE", "Load audio tracks first before importing a tracklist or CUE sheet.");
+        return;
+    }
+
+    QList<int> rows = selectedTrackIndicesSorted();
+    if (rows.isEmpty()) {
+        for (int i = 0; i < m_tracks.size(); ++i) rows.append(i);
+    }
+
+    QStringList fileNames;
+    for (int idx : rows) {
+        fileNames.append(QFileInfo(m_tracks[idx].currentPath).fileName());
+    }
+    QString startDir = QFileInfo(m_tracks[rows.first()].currentPath).absolutePath();
+
+    TracklistImportDialog dlg(fileNames, startDir, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    TracklistImportResult res = dlg.result();
+    int count = qMin(rows.size(), res.tracks.size());
+    if (count == 0) return;
+
+    pushUndoState();
+    int updated = 0;
+    for (int i = 0; i < count; ++i) {
+        TrackEditInfo& t = m_tracks[rows[i]];
+        const ImportedTrackEntry& entry = res.tracks[i];
+        bool changed = false;
+
+        if (res.applyTitle && !entry.title.isEmpty() && !t.lockedFields.contains("title")) {
+            t.metadata.title = entry.title;
+            changed = true;
+        }
+        if (res.applyArtist && !entry.artist.isEmpty() && !t.lockedFields.contains("artist")) {
+            t.metadata.artist = entry.artist;
+            changed = true;
+        }
+        if (res.applyTrackNumber && !entry.trackNumber.isEmpty() && !t.lockedFields.contains("track")) {
+            t.metadata.track = entry.trackNumber;
+            changed = true;
+        }
+        if (res.applyTrackNumber && !t.lockedFields.contains("trackTotal")) {
+            t.metadata.trackTotal = QString("%1").arg(count, 2, 10, QChar('0'));
+            changed = true;
+        }
+        if (res.applyAlbumHeader) {
+            if (!res.albumTitle.isEmpty() && !t.lockedFields.contains("album")) {
+                t.metadata.album = res.albumTitle;
+                changed = true;
+            }
+            if (!res.albumArtist.isEmpty() && !t.lockedFields.contains("albumArtist")) {
+                t.metadata.albumArtist = res.albumArtist;
+                changed = true;
+            }
+            if (!res.year.isEmpty() && !t.lockedFields.contains("year")) {
+                t.metadata.year = res.year;
+                changed = true;
+            }
+            if (!res.genre.isEmpty() && !t.lockedFields.contains("genre")) {
+                t.metadata.genre = res.genre;
+                changed = true;
+            }
         }
 
         if (changed) {
@@ -3782,6 +4968,7 @@ void TagEditorWidget::applyBatchTransform(const QString& actionId) {
 
     populateTable();
     updateFormFromSelection();
-    emit statusChanged(QString("Applied transform to %1 track(s).").arg(updated));
+    emit statusChanged(QString("Imported tracklist/CUE metadata onto %1 track(s).").arg(updated));
 }
+
 

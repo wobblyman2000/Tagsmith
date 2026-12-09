@@ -5,6 +5,7 @@
 #include <QTreeView>
 #include <QFileSystemModel>
 #include <QLineEdit>
+#include <QComboBox>
 #include <QCheckBox>
 #include <QLabel>
 #include <QStringList>
@@ -54,6 +55,7 @@ private:
     QLineEdit* m_pathEdit = nullptr;
 
     QLineEdit* m_filterEdit = nullptr;
+    QComboBox* m_comboAuditFilter = nullptr;
     QCheckBox* m_chkRecursive = nullptr;
 
     TagEditorWidget* m_editor = nullptr;
