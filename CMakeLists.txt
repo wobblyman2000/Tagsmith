@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Tagsmith VERSION 1.1.0 LANGUAGES CXX)
+project(Tagsmith VERSION 1.1.1 LANGUAGES CXX)
 
 configure_file(
     "${PROJECT_SOURCE_DIR}/src/version.h.in"
@@ -36,6 +36,7 @@ add_executable(Tagsmith
     src/metadatacasingdialog.h
     src/metadatacasingdialog.cpp
     src/theme.h
+    src/resources.qrc
 )
 
 target_link_libraries(Tagsmith PRIVATE
@@ -54,3 +55,4 @@ target_include_directories(Tagsmith PRIVATE
 
 install(TARGETS Tagsmith DESTINATION bin)
 install(FILES tagsmith.desktop DESTINATION share/applications)
+install(FILES src/tagsmith.svg DESTINATION share/icons/hicolor/scalable/apps)

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e1e2e"/>
+      <stop offset="100%" stop-color="#11111b"/>
+    </linearGradient>
+    <linearGradient id="tagGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#89b4fa"/>
+      <stop offset="55%" stop-color="#b4befe"/>
+      <stop offset="100%" stop-color="#94e2d5"/>
+    </linearGradient>
+    <linearGradient id="vinylGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#313244"/>
+      <stop offset="100%" stop-color="#181825"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a6e3a1"/>
+      <stop offset="100%" stop-color="#89dceb"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app badge background -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bgGrad)" stroke="#45475a" stroke-width="5"/>
+
+  <!-- Subtle Vinyl Record peeking behind the tag -->
+  <g transform="translate(152, 134)">
+    <circle cx="0" cy="0" r="74" fill="url(#vinylGrad)" stroke="#585b70" stroke-width="3"/>
+    <circle cx="0" cy="0" r="58" fill="none" stroke="#45475a" stroke-width="2" stroke-dasharray="14 6"/>
+    <circle cx="0" cy="0" r="44" fill="none" stroke="#45475a" stroke-width="1.5"/>
+    <circle cx="0" cy="0" r="24" fill="url(#accentGrad)"/>
+    <circle cx="0" cy="0" r="7" fill="#11111b"/>
+  </g>
+
+  <!-- Metadata Tag Shape (angled like a classic audio tag) -->
+  <g transform="translate(106, 126) rotate(-38)">
+    <path d="M -54,-66 L 26,-66 L 64,-24 L 64,66 Q 64,78 52,78 L -52,78 Q -64,78 -64,66 L -64,-54 Q -64,-66 -52,-66 Z"
+          fill="url(#tagGrad)" stroke="#11111b" stroke-width="6" stroke-linejoin="round"/>
+    <!-- Tag hole -->
+    <circle cx="-30" cy="-32" r="11" fill="#1e1e2e" stroke="#11111b" stroke-width="3"/>
+    <!-- Musical eighth-note emblem carved into the tag -->
+    <g transform="rotate(38) translate(2, 14)">
+      <path d="M -10,22 L -10,-18 L 20,-26 L 20,14" fill="none" stroke="#11111b" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+      <ellipse cx="-17" cy="22" rx="11" ry="8" transform="rotate(-18 -17 22)" fill="#11111b"/>
+      <ellipse cx="13" cy="14" rx="11" ry="8" transform="rotate(-18 13 14)" fill="#11111b"/>
+    </g>
+  </g>
+</svg>

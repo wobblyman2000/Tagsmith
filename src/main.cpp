@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QIcon>
 #include "mainwindow.h"
 #include "version.h"
 
@@ -9,6 +10,7 @@ int main(int argc, char* argv[]) {
     app.setOrganizationName("Tagsmith");
     app.setApplicationVersion(TAGSMITH_VERSION_STRING);
     app.setDesktopFileName("tagsmith");
+    app.setWindowIcon(QIcon(":/icons/tagsmith.svg"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription("Tagsmith — Standalone Linux Music Tag Editor & Organizer");
