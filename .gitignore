@@ -1,0 +1,25 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Compiled binaries & object files
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+Tagsmith
+
+# CMake / IDE / Editor files
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+*.user
+*.autosave
+*~
+.DS_Store

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tagsmith
+GenericName=Music Tag Editor
+Comment=Standalone Linux music tag editor, organizer, and metadata workstation
+Exec=Tagsmith %F
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;AudioVideoEditing;Qt;
+MimeType=audio/mpeg;audio/flac;audio/mp4;audio/ogg;audio/opus;audio/x-wav;audio/x-aiff;audio/x-ms-wma;audio/x-ape;audio/x-wavpack;inode/directory;
+StartupWMClass=Tagsmith
